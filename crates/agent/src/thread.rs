@@ -7116,6 +7116,7 @@ impl ToolCallEventStream {
             };
         }
 
+        debug_assert!(false, "unexpected permission option_id: {option_id}");
         Err(anyhow!("unexpected permission option_id: {option_id}"))
     }
 
