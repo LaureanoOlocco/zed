@@ -9,9 +9,9 @@ use agent_client_protocol::v2::schema as acp;
 use anyhow::Result;
 use futures::{FutureExt as _, StreamExt};
 use gpui::{App, Entity, SharedString, Task};
-use language::{OffsetRangeExt, ParseStatus, Point};
+use language::{Buffer, BufferSnapshot, OffsetRangeExt, ParseStatus, Point};
 use project::{
-    Project, ProjectPath, SearchResults, WorktreeSettings,
+    Project, ProjectItem, ProjectPath, SearchResults, WorktreeSettings,
     search::{SearchQuery, SearchResult},
 };
 use schemars::JsonSchema;
@@ -89,6 +89,22 @@ impl GrepToolInput {
     pub fn page(&self) -> u32 {
         1 + (self.offset / RESULTS_PER_PAGE)
     }
+
+    fn title(&self) -> String {
+        let page = self.page();
+        let regex = MarkdownInlineCode(&self.regex);
+        let case_info = if self.case_sensitive {
+            " (case-sensitive)"
+        } else {
+            ""
+        };
+
+        if page > 1 {
+            format!("Get page {page} of search results for regex {regex}{case_info}")
+        } else {
+            format!("Search files for regex {regex}{case_info}")
+        }
+    }
 }
 
 const RESULTS_PER_PAGE: u32 = 20;
@@ -100,6 +116,34 @@ pub struct GrepTool {
 impl GrepTool {
     pub fn new(project: Entity<Project>) -> Self {
         Self { project }
+    }
+}
+
+async fn searchable_snapshot(
+    buffer: &Entity<Buffer>,
+    cx: &impl gpui::AppContext,
+) -> Result<Option<(ProjectPath, BufferSnapshot)>> {
+    let mut parse_status = buffer.read_with(cx, |buffer, _| buffer.parse_status());
+    loop {
+        // A file can move or become private while parsing, so recheck after each wait.
+        let Some(project_path) = buffer.read_with(cx, |buffer, cx| {
+            let project_path = buffer.project_path(cx)?;
+            let settings = WorktreeSettings::get(Some((&project_path).into()), cx);
+            if settings.is_path_excluded(&project_path.path)
+                || settings.is_path_private(&project_path.path)
+            {
+                return None;
+            }
+            Some(project_path)
+        }) else {
+            return Ok(None);
+        };
+
+        if *parse_status.borrow() == ParseStatus::Idle {
+            let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+            return Ok(Some((project_path, snapshot)));
+        }
+        parse_status.changed().await?;
     }
 }
 
@@ -119,24 +163,9 @@ impl AgentTool for GrepTool {
         _cx: &mut App,
     ) -> SharedString {
         match input {
-            Ok(input) => {
-                let page = input.page();
-                let regex_str = MarkdownInlineCode(&input.regex);
-                let case_info = if input.case_sensitive {
-                    " (case-sensitive)"
-                } else {
-                    ""
-                };
-
-                if page > 1 {
-                    format!("Get page {page} of search results for regex {regex_str}{case_info}")
-                } else {
-                    format!("Search files for regex {regex_str}{case_info}")
-                }
-            }
+            Ok(input) => input.title().into(),
             Err(_) => "Search with regex".into(),
         }
-        .into()
     }
 
     fn run(
@@ -233,30 +262,17 @@ impl AgentTool for GrepTool {
                     continue;
                 }
 
-                let mut parse_status = buffer.read_with(cx, |buffer, _| buffer.parse_status());
-                while *parse_status.borrow() != ParseStatus::Idle {
-                    parse_status.changed().await.map_err(|e| e.to_string())?;
-                }
-
-                // Use the same snapshot for the path check and snippets, even if
-                // the buffer changes while the user is deciding whether to allow it.
-                let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
-                let Some(file) = snapshot.file() else {
+                let Some((project_path, snapshot)) = searchable_snapshot(&buffer, cx)
+                    .await
+                    .map_err(|error| error.to_string())?
+                else {
                     continue;
                 };
 
+                // Use the same snapshot for the path check and snippets, even if
+                // the buffer changes while the user is deciding whether to allow it.
                 let Some((path, abs_path, resolved)) = project.read_with(cx, |project, cx| {
-                    let project_path = ProjectPath {
-                        worktree_id: file.worktree_id(cx),
-                        path: file.path().clone(),
-                    };
-                    let settings = WorktreeSettings::get(Some((&project_path).into()), cx);
-                    if settings.is_path_excluded(&project_path.path)
-                        || settings.is_path_private(&project_path.path)
-                    {
-                        return None;
-                    }
-
+                    let file = snapshot.file()?;
                     let resolved = resolve_project_path_symlinks(
                         project,
                         project_path,
@@ -268,14 +284,23 @@ impl AgentTool for GrepTool {
                     continue;
                 };
 
-                if let ResolvedProjectPath::SymlinkEscape { .. } = resolved {
+                if let ResolvedProjectPath::SymlinkEscape { canonical_target, .. } = resolved {
                     if include_external_files.is_none() {
+                        let title = format!(
+                            "Search this symlink and any others pointing outside the project? {} → {}",
+                            MarkdownInlineCode(&path.to_string_lossy()),
+                            MarkdownInlineCode(&canonical_target.to_string_lossy()),
+                        );
                         let authorize = cx.update(|cx| {
                             event_stream.authorize_always_prompt(
-                                "Some symlinks point outside the project. Include matches from all of them in this search?",
+                                title,
                                 ToolPermissionContext::symlink_target(Self::NAME, Vec::new()),
                                 cx,
                             )
+                        });
+                        // The permission prompt replaces the tool call's title until we reset it.
+                        let _restore_title = util::defer(|| {
+                            event_stream.update_fields(|update| update.title(input.title()));
                         });
                         include_external_files = Some(futures::select_biased! {
                             _ = event_stream.cancelled_by_user().fuse() => {
@@ -1295,6 +1320,40 @@ mod tests {
         Arc::new(GrepTool::new(project))
     }
 
+    async fn expect_restored_title(events: &mut crate::ToolCallEventStreamReceiver, title: &str) {
+        let update = events.expect_update_fields().await;
+        assert_eq!(
+            update,
+            acp::ToolCallUpdate::new(update.tool_call_id.clone()).title(title)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_grep_skips_private_file_without_waiting_for_parse(cx: &mut TestAppContext) {
+        let tool = setup_symlink_test(cx).await;
+        let buffer = tool
+            .project
+            .update(cx, |project, cx| {
+                let path = project
+                    .find_project_path("project/private.txt", cx)
+                    .expect("private file");
+                project.open_buffer(path, cx)
+            })
+            .await
+            .expect("open private file");
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_sync_parse_timeout(None);
+            buffer.set_language(Some(language::rust_lang()), cx);
+            assert!(buffer.is_parsing());
+        });
+
+        let snapshot = searchable_snapshot(&buffer, cx)
+            .now_or_never()
+            .expect("private files should not wait for parsing")
+            .expect("check file settings");
+        assert!(snapshot.is_none());
+    }
+
     #[gpui::test]
     async fn test_grep_in_project_symlinks_need_no_authorization(cx: &mut TestAppContext) {
         let tool = setup_symlink_test(cx).await;
@@ -1324,14 +1383,17 @@ mod tests {
             AgentSettings::override_global(settings, cx);
         });
         let (stream, mut events) = ToolCallEventStream::test();
-        let input = ToolInput::ready(json!({"regex": "needle"}));
+        let input = ToolInput::ready(json!({"regex": "needle", "case_sensitive": true}));
         let task = cx.update(|cx| tool.clone().run(input, stream, cx));
 
         let auth = events.expect_authorization().await;
         let title = auth.tool_call.title.value().expect("authorization title");
         assert_eq!(
-            title,
-            "Some symlinks point outside the project. Include matches from all of them in this search?"
+            title.replace('\\', "/"),
+            format!(
+                "Search this symlink and any others pointing outside the project? `project/external.txt` → `{}`",
+                path!("/root/outside.txt").replace('\\', "/"),
+            )
         );
         let context = auth.context.expect("symlink permission context");
         assert!(context.input_values.is_empty());
@@ -1344,6 +1406,11 @@ mod tests {
             ))
             .expect("send approval");
 
+        expect_restored_title(
+            &mut events,
+            "Search files for regex `needle` (case-sensitive)",
+        )
+        .await;
         let update = events.expect_update_fields().await;
         let output = task.await.expect("approved search should succeed");
         assert!(output.contains("needle with external content"));
@@ -1373,6 +1440,7 @@ mod tests {
             .expect("send denial");
 
         assert_eq!(task.await, Ok("No matches found".to_string()));
+        expect_restored_title(&mut events, "Search files for regex `needle`").await;
         assert!(events.next().await.is_none());
     }
 
@@ -1406,6 +1474,7 @@ mod tests {
                 ))
                 .expect("send denial");
 
+            expect_restored_title(&mut events, "Search files for regex `needle`").await;
             assert_eq!(events.expect_update_fields().await, expected_update);
             assert_eq!(task.await, Ok(expected));
             assert!(events.next().await.is_none());
@@ -1453,6 +1522,7 @@ mod tests {
 
         drop(events.expect_authorization().await);
         assert_eq!(task.await, Err("authorization channel closed".to_string()));
+        expect_restored_title(&mut events, "Search files for regex `needle`").await;
         assert!(events.next().await.is_none());
     }
 
@@ -1466,6 +1536,7 @@ mod tests {
         let _pending = events.expect_authorization().await;
         ToolCallEventStream::signal_cancellation_with_sender(&mut cancel);
         assert_eq!(task.await, Err("Search cancelled by user".to_string()));
+        expect_restored_title(&mut events, "Search files for regex `needle`").await;
         assert!(events.next().await.is_none());
     }
 
