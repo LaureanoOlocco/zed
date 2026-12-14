@@ -1198,6 +1198,10 @@ pub struct ToolCallAuthorization {
     pub kind: acp_thread::AuthorizationKind,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Permission to run tool denied by user")]
+pub(crate) struct ToolPermissionDeniedByUser;
+
 fn ensure_tool_call_authorization_not_interrupted(
     outcome: &acp_thread::SelectedPermissionOutcome,
 ) -> Result<()> {
@@ -7063,15 +7067,13 @@ impl ToolCallEventStream {
     }
 
     /// Interprets a `SelectedPermissionOutcome` and persists any settings changes.
-    /// Returns `true` if the tool call should be allowed, `false` if denied.
+    /// An explicit rejection returns [`ToolPermissionDeniedByUser`].
     fn persist_permission_outcome(
         outcome: &acp_thread::SelectedPermissionOutcome,
         fs: Option<Arc<dyn Fs>>,
         cx: &AsyncApp,
     ) -> Result<()> {
         let option_id = outcome.option_id.0.as_ref();
-        let err = || Err(anyhow!("Permission to run tool denied by user"));
-
         let always_permission = option_id
             .strip_prefix("always_allow:")
             .map(|tool| (tool, ToolPermissionMode::Allow))
@@ -7097,7 +7099,7 @@ impl ToolCallEventStream {
             return if mode == ToolPermissionMode::Allow {
                 Ok(())
             } else {
-                err()
+                Err(ToolPermissionDeniedByUser.into())
             };
         }
 
@@ -7107,12 +7109,14 @@ impl ToolCallEventStream {
                 outcome.params.is_none(),
                 "unexpected params for once-only permission"
             );
-            return if option_id == "allow" { Ok(()) } else { err() };
+            return if option_id == "allow" {
+                Ok(())
+            } else {
+                Err(ToolPermissionDeniedByUser.into())
+            };
         }
 
-        debug_assert!(false, "unexpected permission option_id: {option_id}");
-
-        err()
+        Err(anyhow!("unexpected permission option_id: {option_id}"))
     }
 
     /// Persists an "always allow" or "always deny" permission, using sub_patterns

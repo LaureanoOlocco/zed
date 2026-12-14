@@ -1,4 +1,8 @@
-use crate::{AgentTool, ToolCallEventStream, ToolInput};
+use super::tool_permissions::{
+    ResolvedProjectPath, authorize_symlink_access, canonicalize_worktree_roots,
+    resolve_project_path_symlinks,
+};
+use crate::{AgentTool, ToolCallEventStream, ToolInput, ToolPermissionDeniedByUser};
 use acp_thread::MentionUri;
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Result;
@@ -190,7 +194,9 @@ impl AgentTool for GrepTool {
                 )
             })?;
 
-            let project = project.downgrade();
+            let fs = project.read_with(cx, |project, _| project.fs().clone());
+            let canonical_roots = canonicalize_worktree_roots(&project, &fs, cx).await;
+
             // Keep the search alive for the duration of result iteration. Dropping this task is the
             // cancellation mechanism; we intentionally do not detach it.
             let SearchResults {rx, ..}  = results;
@@ -225,44 +231,70 @@ impl AgentTool for GrepTool {
                     continue;
                 }
 
-                let (Some((path, project_path)), mut parse_status) =
-                    buffer.read_with(cx, |buffer, cx| {
-                        (
-                            buffer.file().map(|file| {
-                                (
-                                    file.full_path(cx),
-                                    ProjectPath {
-                                        worktree_id: file.worktree_id(cx),
-                                        path: file.path().clone(),
-                                    },
-                                )
-                            }),
-                            buffer.parse_status(),
-                        )
-                    })
-                else {
-                    continue;
-                };
-
-                // Check if this file should be excluded based on its worktree settings
-                if cx.update(|cx| {
-                    let worktree_settings = WorktreeSettings::get(Some((&project_path).into()), cx);
-                    worktree_settings.is_path_excluded(&project_path.path)
-                        || worktree_settings.is_path_private(&project_path.path)
-                }) {
-                    continue;
-                }
-
-                let abs_path = project
-                    .read_with(cx, |project, cx| project.absolute_path(&project_path, cx))
-                    .ok()
-                    .flatten();
-
+                let mut parse_status = buffer.read_with(cx, |buffer, _| buffer.parse_status());
                 while *parse_status.borrow() != ParseStatus::Idle {
                     parse_status.changed().await.map_err(|e| e.to_string())?;
                 }
 
-                let snapshot = buffer.read_with(cx, |buffer, _cx| buffer.snapshot());
+                // Use the same snapshot for the path check and snippets, even if
+                // the buffer changes while the user is deciding whether to allow it.
+                let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+                let Some(file) = snapshot.file() else {
+                    continue;
+                };
+
+                let Some((path, abs_path, resolved)) = project
+                    .read_with(cx, |project, cx| {
+                        let project_path = ProjectPath {
+                            worktree_id: file.worktree_id(cx),
+                            path: file.path().clone(),
+                        };
+                        let settings = WorktreeSettings::get(Some((&project_path).into()), cx);
+                        if settings.is_path_excluded(&project_path.path)
+                            || settings.is_path_private(&project_path.path)
+                        {
+                            return Ok(None);
+                        }
+
+                        let resolved = resolve_project_path_symlinks(
+                            project,
+                            project_path,
+                            &canonical_roots,
+                            cx,
+                        )?;
+                        anyhow::Ok(Some((
+                            file.full_path(cx),
+                            file.file_system_abs_path(cx),
+                            resolved,
+                        )))
+                    })
+                    .map_err(|error| error.to_string())?
+                else {
+                    continue;
+                };
+
+                if let ResolvedProjectPath::SymlinkEscape { canonical_target, .. } = resolved {
+                    let authorize = cx.update(|cx| {
+                        authorize_symlink_access(
+                            Self::NAME,
+                            &path.to_string_lossy(),
+                            &canonical_target,
+                            &event_stream,
+                            cx,
+                        )
+                    });
+                    futures::select_biased! {
+                        _ = event_stream.cancelled_by_user().fuse() => {
+                            return Err("Search cancelled by user".to_string());
+                        }
+                        result = authorize.fuse() => match result {
+                            Ok(()) => {}
+                            // Reporting a denial would tell the model that this file matched.
+                            Err(error) if error.is::<ToolPermissionDeniedByUser>() => continue 'outer,
+                            Err(error) => return Err(error.to_string()),
+                        },
+                    }
+                }
 
                 let mut ranges = ranges
                     .into_iter()
@@ -420,6 +452,7 @@ mod tests {
     use crate::ToolCallEventStream;
 
     use super::*;
+    use agent_settings::AgentSettings;
     use gpui::{TestAppContext, UpdateGlobal};
     use project::{FakeFs, Project};
     use serde_json::json;
@@ -1214,6 +1247,189 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
+    }
+
+    async fn setup_symlink_test(cx: &mut TestAppContext) -> Arc<GrepTool> {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "shared": {
+                    "other.txt": "local needle in another worktree",
+                    "project": { "external.txt": "unrelated" }
+                },
+                "project": {
+                    ".zed": { "settings.json": r#"{ "private_files": ["**/private.txt"] }"# },
+                    "ordinary.txt": "local needle"
+                },
+                "outside.txt": "needle with external content"
+            }),
+        )
+        .await;
+        fs.insert_symlink(path!("/root/project/internal.txt"), "ordinary.txt".into())
+            .await;
+        fs.insert_symlink(
+            path!("/root/project/cross.txt"),
+            "../shared/other.txt".into(),
+        )
+        .await;
+        fs.insert_symlink(path!("/root/project/external.txt"), "../outside.txt".into())
+            .await;
+        fs.insert_symlink(path!("/root/project/private.txt"), "../outside.txt".into())
+            .await;
+
+        // A lookup of the display path `project/external.txt` would find the
+        // unrelated file in the first worktree instead of the matched symlink.
+        let project = Project::test(
+            fs,
+            [
+                path!("/root/shared").as_ref(),
+                path!("/root/project").as_ref(),
+            ],
+            cx,
+        )
+        .await;
+        cx.run_until_parked();
+        Arc::new(GrepTool::new(project))
+    }
+
+    #[gpui::test]
+    async fn test_grep_in_project_symlinks_need_no_authorization(cx: &mut TestAppContext) {
+        let tool = setup_symlink_test(cx).await;
+        let (stream, mut events) = ToolCallEventStream::test();
+        let input = ToolInput::ready(json!({"regex": "local", "include_pattern": "project/**"}));
+        let task = cx.update(|cx| tool.run(input, stream, cx));
+
+        events.expect_update_fields().await;
+        let output = task.await.expect("in-project matches should be allowed");
+        let paths = extract_paths_from_results(&output.replace('\\', "/"));
+        assert_eq!(
+            paths,
+            [
+                "project/cross.txt",
+                "project/internal.txt",
+                "project/ordinary.txt"
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_grep_symlink_escape_requires_authorization(cx: &mut TestAppContext) {
+        let tool = setup_symlink_test(cx).await;
+        cx.update(|cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
+            AgentSettings::override_global(settings, cx);
+        });
+        let (stream, mut events) = ToolCallEventStream::test();
+        let input = ToolInput::ready(json!({"regex": "needle"}));
+        let task = cx.update(|cx| tool.run(input, stream, cx));
+
+        let auth = events.expect_authorization().await;
+        let title = auth.tool_call.title.value().expect("authorization title");
+        assert!(title.replace('\\', "/").contains("project/external.txt"));
+        assert!(title.contains(path!("/root/outside.txt")));
+        assert!(auth.tool_call.content.value().is_none());
+        assert!(auth.tool_call.locations.value().is_none());
+        auth.response
+            .send(acp_thread::SelectedPermissionOutcome::new(
+                acp::PermissionOptionId::new("allow"),
+                acp::PermissionOptionKind::AllowOnce,
+            ))
+            .expect("send approval");
+
+        let update = events.expect_update_fields().await;
+        let output = task.await.expect("approved search should succeed");
+        assert!(output.contains("needle with external content"));
+        assert!(output.contains("local needle"));
+        assert!(!output.contains("private.txt"));
+        let locations = update.locations.value().expect("match locations");
+        let link = PathBuf::from(path!("/root/project/external.txt"));
+        assert!(locations.iter().any(|location| location.path.0 == link));
+    }
+
+    #[gpui::test]
+    async fn test_grep_denied_symlink_returns_no_matches(cx: &mut TestAppContext) {
+        let tool = setup_symlink_test(cx).await;
+        let (stream, mut events) = ToolCallEventStream::test();
+        let input = ToolInput::ready(json!({
+            "regex": "needle",
+            "include_pattern": "project/external.txt"
+        }));
+        let task = cx.update(|cx| tool.run(input, stream, cx));
+
+        let auth = events.expect_authorization().await;
+        auth.response
+            .send(acp_thread::SelectedPermissionOutcome::new(
+                acp::PermissionOptionId::new("deny"),
+                acp::PermissionOptionKind::RejectOnce,
+            ))
+            .expect("send denial");
+
+        assert_eq!(task.await, Ok("No matches found".to_string()));
+        assert!(events.next().await.is_none());
+    }
+
+    #[gpui::test]
+    async fn test_grep_denied_symlink_does_not_affect_other_matches(cx: &mut TestAppContext) {
+        let tool = setup_symlink_test(cx).await;
+        for offset in [0, 2] {
+            // Only the external file matches `needle` but not `local`. Its path
+            // sorts between cross.txt and internal.txt in the search results.
+            let input = |regex: &str| {
+                ToolInput::ready(json!({
+                    "regex": regex,
+                    "include_pattern": "project/**",
+                    "offset": offset,
+                }))
+            };
+            let (stream, mut events) = ToolCallEventStream::test();
+            let expected = cx
+                .update(|cx| tool.clone().run(input("local"), stream, cx))
+                .await
+                .expect("in-project search");
+            let expected_update = events.expect_update_fields().await;
+
+            let (stream, mut events) = ToolCallEventStream::test();
+            let task = cx.update(|cx| tool.clone().run(input("needle"), stream, cx));
+            let auth = events.expect_authorization().await;
+            auth.response
+                .send(acp_thread::SelectedPermissionOutcome::new(
+                    acp::PermissionOptionId::new("deny"),
+                    acp::PermissionOptionKind::RejectOnce,
+                ))
+                .expect("send denial");
+
+            assert_eq!(task.await, Ok(expected));
+            assert_eq!(events.expect_update_fields().await, expected_update);
+            assert!(events.next().await.is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_grep_closed_authorization_channel_is_not_denial(cx: &mut TestAppContext) {
+        let tool = setup_symlink_test(cx).await;
+        let (stream, mut events) = ToolCallEventStream::test();
+        let input = ToolInput::ready(json!({"regex": "needle"}));
+        let task = cx.update(|cx| tool.run(input, stream, cx));
+
+        drop(events.expect_authorization().await);
+        assert_eq!(task.await, Err("authorization channel closed".to_string()));
+        assert!(events.next().await.is_none());
+    }
+
+    #[gpui::test]
+    async fn test_grep_cancel_during_symlink_authorization(cx: &mut TestAppContext) {
+        let tool = setup_symlink_test(cx).await;
+        let (stream, mut events, mut cancel) = ToolCallEventStream::test_with_cancellation();
+        let input = ToolInput::ready(json!({"regex": "needle"}));
+        let task = cx.update(|cx| tool.run(input, stream, cx));
+
+        let _pending = events.expect_authorization().await;
+        ToolCallEventStream::signal_cancellation_with_sender(&mut cancel);
+        assert_eq!(task.await, Err("Search cancelled by user".to_string()));
+        assert!(events.next().await.is_none());
     }
 
     #[gpui::test]

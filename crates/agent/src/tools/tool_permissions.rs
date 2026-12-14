@@ -195,6 +195,18 @@ pub fn resolve_project_path(
         .find_project_path(path, cx)
         .ok_or_else(|| anyhow!("Path {} is not in the project", path.display()))?;
 
+    resolve_project_path_symlinks(project, project_path, canonical_worktree_roots, cx)
+}
+
+/// Use the buffer's worktree ID when it is known. Looking up its display path
+/// again can select a different worktree with a matching relative path.
+pub(super) fn resolve_project_path_symlinks(
+    project: &Project,
+    project_path: ProjectPath,
+    canonical_worktree_roots: &[PathBuf],
+    cx: &App,
+) -> Result<ResolvedProjectPath> {
+    let path = project_path.path.as_std_path();
     let worktree = project
         .worktree_for_id(project_path.worktree_id, cx)
         .ok_or_else(|| anyhow!("Could not resolve path {}", path.display()))?;
