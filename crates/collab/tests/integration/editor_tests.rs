@@ -7596,6 +7596,34 @@ async fn test_guest_settings_wait_for_worktree_trust(
         .await;
     cx_b.run_until_parked();
     assert_eq!(project_tab_size(cx_b), Some(8));
+
+    cx_b.read(ActiveCall::global)
+        .update(cx_b, |call, cx| call.hang_up(cx))
+        .await
+        .unwrap();
+    cx_a.run_until_parked();
+
+    let guest_id = client_b.current_user_id(cx_b).to_proto();
+    cx_a.read(ActiveCall::global)
+        .update(cx_a, |call, cx| call.invite(guest_id, None, cx))
+        .await
+        .unwrap();
+    cx_b.read(ActiveCall::global)
+        .update(cx_b, |call, cx| call.accept_incoming(cx))
+        .await
+        .unwrap();
+    let project_id = cx_a
+        .read(ActiveCall::global)
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+    let rejoined = client_b.join_remote_project(project_id, cx_b).await;
+    let (_workspace_b, cx_b) = client_b.build_workspace(&rejoined, cx_b);
+    assert!(has_restricted_worktrees(&rejoined, cx_b));
+    assert_eq!(project_tab_size(cx_b), None);
+
+    trust_worktree(&rejoined, worktree_id, cx_b);
+    assert_eq!(project_tab_size(cx_b), Some(8));
 }
 
 #[gpui::test]

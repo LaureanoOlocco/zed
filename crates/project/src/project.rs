@@ -1849,12 +1849,13 @@ impl Project {
     ) -> Result<Entity<Self>> {
         let remote_id = response.payload.project_id;
         let role = response.payload.role();
-
         let path_style = if response.payload.windows_paths {
             PathStyle::Windows
         } else {
             PathStyle::Unix
         };
+
+        cx.update(|cx| Self::clear_shared_worktree_settings(&response.payload.worktrees, cx));
 
         let worktree_store = cx.new(|cx| {
             WorktreeStore::remote(
@@ -2990,19 +2991,26 @@ impl Project {
         Ok(())
     }
 
+    // Clear stale settings before the guest reads them, as hosts can reuse
+    // worktree IDs across sessions, so we'd end up applying these settings even
+    // if the guest hasn't yet trusted the worktree.
+    fn clear_shared_worktree_settings(worktrees: &[proto::WorktreeMetadata], cx: &mut App) {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            for worktree_metadata in worktrees {
+                store
+                    .clear_local_settings(WorktreeId::from_proto(worktree_metadata.id), cx)
+                    .log_err();
+            }
+        });
+    }
+
     pub fn rejoined(
         &mut self,
         message: proto::RejoinedProject,
         message_id: u32,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            for worktree_metadata in &message.worktrees {
-                store
-                    .clear_local_settings(WorktreeId::from_proto(worktree_metadata.id), cx)
-                    .log_err();
-            }
-        });
+        Self::clear_shared_worktree_settings(&message.worktrees, cx);
 
         self.join_project_response_message_id = message_id;
         self.set_worktrees_from_proto(message.worktrees, cx)?;
