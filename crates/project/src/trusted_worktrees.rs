@@ -6,7 +6,7 @@
 //! It's also possible to subscribe on [`TrustedWorktreesEvent`] events of this entity to track trust changes dynamically.
 //!
 //! The implementation can synchronize trust information with the remote hosts: currently, WSL and SSH.
-//! Docker and Collab remotes do not employ trust mechanism, as manage that themselves.
+//! Collab guests evaluate trust independently, without syncing or persisting their decisions.
 //!
 //! Unless `trust_all_worktrees` auto trust is enabled, does not trust anything that was not persisted before.
 //! When dealing with "restricted" and other related concepts in the API, it means all explicitly restricted, after any of the [`TrustedWorktreesStore::can_trust`] and [`TrustedWorktreesStore::can_trust_global`] calls.
@@ -373,7 +373,10 @@ impl TrustedWorktreesStore {
                     else {
                         return false;
                     };
-                    let is_file = worktree.read(cx).is_single_file();
+                    let is_file = worktree
+                        .read(cx)
+                        .root_entry()
+                        .is_some_and(|entry| entry.is_file());
 
                     // When trusting an abs path on the host, we transitively trust all single file worktrees on this host too.
                     if is_file && !new_trusted_abs_paths.is_empty() {
@@ -579,7 +582,12 @@ impl TrustedWorktreesStore {
             return true;
         }
 
-        let is_file = worktree.read(cx).is_single_file();
+        // A newly shared directory has no root entry until the first worktree update.
+        // Only confirmed files can inherit trust from an unrelated directory.
+        let is_file = worktree
+            .read(cx)
+            .root_entry()
+            .is_some_and(|entry| entry.is_file());
         if self
             .restricted
             .get(&weak_worktree_store)

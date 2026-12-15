@@ -4105,7 +4105,16 @@ impl Project {
         }
     }
 
-    fn on_worktree_added(&mut self, worktree: &Entity<Worktree>, _: &mut Context<Self>) {
+    fn on_worktree_added(&mut self, worktree: &Entity<Worktree>, cx: &mut Context<Self>) {
+        // Collab guests receive worktrees directly, bypassing WorktreeStore::create_worktree.
+        if self.is_via_collab()
+            && let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx)
+        {
+            trusted_worktrees.update(cx, |trusted_worktrees, cx| {
+                trusted_worktrees.can_trust(&self.worktree_store, worktree.read(cx).id(), cx);
+            });
+        }
+
         let mut remotely_created_models = self.remotely_created_models.lock();
         if remotely_created_models.retain_count > 0 {
             remotely_created_models.worktrees.push(worktree.clone())

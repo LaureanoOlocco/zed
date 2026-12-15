@@ -24,7 +24,7 @@ use futures::{
 };
 use git::repository::repo_path;
 use gpui::{
-    App, AppContext as _, Entity, Rgba, SharedString, TestAppContext, UpdateGlobal, VisualContext,
+    App, AppContext, Entity, Rgba, SharedString, TestAppContext, UpdateGlobal, VisualContext,
     VisualTestContext,
 };
 use indoc::indoc;
@@ -36,7 +36,7 @@ use lsp::DEFAULT_LSP_REQUEST_TIMEOUT;
 use multi_buffer::{AnchorRangeExt as _, MultiBufferRow};
 use pretty_assertions::assert_eq;
 use project::{
-    ProgressToken, ProjectPath, SERVER_PROGRESS_THROTTLE_TIMEOUT,
+    ProgressToken, Project, ProjectPath, SERVER_PROGRESS_THROTTLE_TIMEOUT, WorktreeId,
     lsp_store::{
         TokenType,
         emmet_ext::LspExpandAbbreviation,
@@ -7401,19 +7401,29 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
     });
 }
 
+fn has_restricted_worktrees(project: &Entity<Project>, cx: &impl AppContext) -> bool {
+    project.read_with(cx, |project, cx| {
+        TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
+    })
+}
+
+fn trust_worktree(project: &Entity<Project>, worktree_id: WorktreeId, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        let worktree_store = project.read(cx).worktree_store();
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust store initialized")
+            .update(cx, |trusted_worktrees, cx| {
+                trusted_worktrees.trust(
+                    &worktree_store,
+                    HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+                    cx,
+                );
+            });
+    });
+}
+
 #[gpui::test]
 async fn test_remote_project_worktree_trust(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let has_restricted_worktrees = |project: &gpui::Entity<project::Project>,
-                                    cx: &mut VisualTestContext| {
-        cx.update(|_, cx| {
-            let worktree_store = project.read(cx).worktree_store();
-            TrustedWorktrees::try_get_global(cx)
-                .unwrap()
-                .read(cx)
-                .has_restricted_worktrees(&worktree_store, cx)
-        })
-    };
-
     cx_a.update(|cx| {
         project::trusted_worktrees::init(HashMap::default(), cx);
     });
@@ -7449,6 +7459,10 @@ async fn test_remote_project_worktree_trust(cx_a: &mut TestAppContext, cx_b: &mu
         .unwrap();
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    assert!(
+        has_restricted_worktrees(&project_b, cx_b),
+        "the guest should be restricted before opening a workspace"
+    );
     let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
 
     let _editor_a = workspace_a
@@ -7481,36 +7495,39 @@ async fn test_remote_project_worktree_trust(cx_a: &mut TestAppContext, cx_b: &mu
         .downcast::<Editor>()
         .unwrap();
 
-    cx_a.run_until_parked();
-    cx_b.run_until_parked();
-
     assert!(
         has_restricted_worktrees(&project_a, cx_a),
         "local client should have restricted worktrees after opening it"
     );
     assert!(
-        !has_restricted_worktrees(&project_b, cx_b),
-        "remote client joined a project should have no restricted worktrees"
+        has_restricted_worktrees(&project_b, cx_b),
+        "opening a file should not grant guest trust"
     );
 
-    cx_a.update(|_, cx| {
-        if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
-            trusted_worktrees.update(cx, |trusted_worktrees, cx| {
-                trusted_worktrees.trust(
-                    &project_a.read(cx).worktree_store(),
-                    HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
-                    cx,
-                );
-            });
-        }
-    });
+    trust_worktree(&project_a, worktree_id, cx_a);
     assert!(
         !has_restricted_worktrees(&project_a, cx_a),
         "local client should have no worktrees after trusting those"
     );
     assert!(
-        !has_restricted_worktrees(&project_b, cx_b),
-        "remote client should still be trusted"
+        has_restricted_worktrees(&project_b, cx_b),
+        "the host's trust decision should not grant guest trust"
+    );
+
+    trust_worktree(&project_b, worktree_id, cx_b);
+    assert!(!has_restricted_worktrees(&project_b, cx_b));
+
+    client_a.fs().insert_tree(path!("/b"), json!({})).await;
+    project_a
+        .update(cx_a, |project, cx| {
+            project.find_or_create_worktree(path!("/b"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx_b.run_until_parked();
+    assert!(
+        has_restricted_worktrees(&project_b, cx_b),
+        "a new shared worktree should be evaluated independently"
     );
 }
 
