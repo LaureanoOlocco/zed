@@ -7532,6 +7532,73 @@ async fn test_remote_project_worktree_trust(cx_a: &mut TestAppContext, cx_b: &mu
 }
 
 #[gpui::test]
+async fn test_guest_settings_wait_for_worktree_trust(
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    cx_b.update(|cx| project::trusted_worktrees::init(HashMap::default(), cx));
+    let mut server = TestServer::start(cx_a.executor()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    client_a
+        .fs()
+        .insert_tree(
+            path!("/a"),
+            json!({ ".zed": { "settings.json": r#"{ "tab_size": 2 }"# } }),
+        )
+        .await;
+
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/a"), cx_a).await;
+    let project_id = cx_a
+        .read(ActiveCall::global)
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    let (_workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+
+    let project_tab_size = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            cx.global::<SettingsStore>()
+                .local_settings(worktree_id)
+                .next()
+                .and_then(|(_, settings)| settings.all_languages.defaults.tab_size)
+                .map(NonZeroU32::get)
+        })
+    };
+
+    assert_eq!(project_tab_size(cx_b), None,);
+
+    client_a
+        .fs()
+        .insert_file(
+            path!("/a/.zed/settings.json"),
+            r#"{ "tab_size": 6 }"#.into(),
+        )
+        .await;
+    cx_b.run_until_parked();
+    assert_eq!(project_tab_size(cx_b), None);
+
+    trust_worktree(&project_b, worktree_id, cx_b);
+    assert_eq!(project_tab_size(cx_b), Some(6));
+
+    client_a
+        .fs()
+        .insert_file(
+            path!("/a/.zed/settings.json"),
+            r#"{ "tab_size": 8 }"#.into(),
+        )
+        .await;
+    cx_b.run_until_parked();
+    assert_eq!(project_tab_size(cx_b), Some(8));
+}
+
+#[gpui::test]
 async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
     let mut server = TestServer::start(cx_a.executor()).await;
     let executor = cx_a.executor();

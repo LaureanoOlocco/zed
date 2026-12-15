@@ -899,7 +899,7 @@ impl Settings for ProjectSettings {
 
 pub enum SettingsObserverMode {
     Local(Arc<dyn Fs>),
-    Remote { via_collab: bool },
+    Remote,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -941,6 +941,57 @@ impl SettingsObserver {
         client.add_entity_message_handler(Self::handle_update_user_settings);
     }
 
+    /// Applies pending settings when a worktree in this observer's store
+    /// becomes trusted.
+    ///
+    /// Returns a subscription that must be kept alive to continue receiving
+    /// trust events, or `None` if the global trust store hasn't been initialized.
+    fn watch_worktree_trust(cx: &mut Context<Self>) -> Option<Subscription> {
+        let trusted_worktrees = TrustedWorktrees::try_get_global(cx)?;
+        let subscription = cx.subscribe(&trusted_worktrees, |settings_observer, _, event, cx| {
+            let TrustedWorktreesEvent::Trusted(store, trusted_paths) = event else {
+                return;
+            };
+
+            if store != &settings_observer.worktree_store.downgrade() {
+                return;
+            }
+
+            for trusted_path in trusted_paths {
+                let Some(pending) = settings_observer
+                    .pending_local_settings
+                    .remove(trusted_path)
+                else {
+                    continue;
+                };
+
+                for ((worktree_id, directory), settings) in pending {
+                    let Some(worktree) = settings_observer
+                        .worktree_store
+                        .read(cx)
+                        .worktree_for_id(worktree_id, cx)
+                    else {
+                        continue;
+                    };
+
+                    settings_observer.update_settings(
+                        worktree,
+                        settings.into_iter().map(|(kind, content)| {
+                            (
+                                LocalSettingsPath::InWorktree(directory.clone()),
+                                kind,
+                                content,
+                            )
+                        }),
+                        cx,
+                    );
+                }
+            }
+        });
+
+        Some(subscription)
+    }
+
     pub fn new_local(
         fs: Arc<dyn Fs>,
         worktree_store: Entity<WorktreeStore>,
@@ -950,50 +1001,6 @@ impl SettingsObserver {
     ) -> Self {
         cx.subscribe(&worktree_store, Self::on_worktree_store_event)
             .detach();
-
-        let _trusted_worktrees_watcher =
-            TrustedWorktrees::try_get_global(cx).map(|trusted_worktrees| {
-                cx.subscribe(
-                    &trusted_worktrees,
-                    move |settings_observer, _, e, cx| match e {
-                        TrustedWorktreesEvent::Trusted(_, trusted_paths) => {
-                            for trusted_path in trusted_paths {
-                                if let Some(pending_local_settings) = settings_observer
-                                    .pending_local_settings
-                                    .remove(trusted_path)
-                                {
-                                    for ((worktree_id, directory_path), settings_contents) in
-                                        pending_local_settings
-                                    {
-                                        let Some(worktree) = settings_observer
-                                            .worktree_store
-                                            .read(cx)
-                                            .worktree_for_id(worktree_id, cx)
-                                        else {
-                                            continue;
-                                        };
-                                        settings_observer.update_settings(
-                                            worktree,
-                                            settings_contents.into_iter().map(|(kind, content)| {
-                                                (
-                                                    LocalSettingsPath::InWorktree(
-                                                        directory_path.clone(),
-                                                    ),
-                                                    kind,
-                                                    content,
-                                                )
-                                            }),
-                                            false,
-                                            cx,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        TrustedWorktreesEvent::Restricted(..) => {}
-                    },
-                )
-            });
 
         let editorconfig_store = cx.global::<SettingsStore>().editorconfig_store.clone();
         let _editorconfig_watcher = cx.subscribe(
@@ -1017,7 +1024,6 @@ impl SettingsObserver {
                                 LocalSettingsKind::Editorconfig,
                                 content.clone(),
                             )],
-                            false,
                             cx,
                         );
                     }
@@ -1030,7 +1036,7 @@ impl SettingsObserver {
             task_store,
             mode: SettingsObserverMode::Local(fs.clone()),
             downstream_client: None,
-            _trusted_worktrees_watcher,
+            _trusted_worktrees_watcher: Self::watch_worktree_trust(cx),
             pending_local_settings: HashMap::default(),
             _user_settings_watcher: None,
             _editorconfig_watcher: Some(_editorconfig_watcher),
@@ -1091,10 +1097,14 @@ impl SettingsObserver {
         Self {
             worktree_store,
             task_store,
-            mode: SettingsObserverMode::Remote { via_collab },
+            mode: SettingsObserverMode::Remote,
             downstream_client: None,
             project_id: REMOTE_SERVER_PROJECT_ID,
-            _trusted_worktrees_watcher: None,
+            _trusted_worktrees_watcher: if via_collab {
+                Self::watch_worktree_trust(cx)
+            } else {
+                None
+            },
             pending_local_settings: HashMap::default(),
             _user_settings_watcher: user_settings_watcher,
             _editorconfig_watcher: None,
@@ -1181,10 +1191,6 @@ impl SettingsObserver {
         )?;
 
         this.update(&mut cx, |this, cx| {
-            let is_via_collab = match &this.mode {
-                SettingsObserverMode::Local(..) => false,
-                SettingsObserverMode::Remote { via_collab } => *via_collab,
-            };
             let worktree_id = WorktreeId::from_proto(envelope.payload.worktree_id);
             let Some(worktree) = this
                 .worktree_store
@@ -1201,7 +1207,6 @@ impl SettingsObserver {
                     local_settings_kind_from_proto(kind),
                     envelope.payload.content,
                 )],
-                is_via_collab,
                 cx,
             );
         });
@@ -1425,7 +1430,6 @@ impl SettingsObserver {
                                 content.and_then(|c| c.log_err()),
                             )
                         }),
-                        false,
                         cx,
                     )
                 })
@@ -1440,17 +1444,12 @@ impl SettingsObserver {
         settings_contents: impl IntoIterator<
             Item = (LocalSettingsPath, LocalSettingsKind, Option<String>),
         >,
-        is_via_collab: bool,
         cx: &mut Context<Self>,
     ) {
         let worktree_id = worktree.read(cx).id();
         let remote_worktree_id = worktree.read(cx).id();
         let task_store = self.task_store.clone();
-        let can_trust_worktree = if is_via_collab {
-            OnceCell::from(true)
-        } else {
-            OnceCell::new()
-        };
+        let can_trust_worktree = OnceCell::new();
         for (directory_path, kind, file_content) in settings_contents {
             if kind != LocalSettingsKind::Editorconfig
                 && !*can_trust_worktree.get_or_init(|| {
