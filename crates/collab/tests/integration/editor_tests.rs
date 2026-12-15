@@ -2,6 +2,7 @@ use crate::TestServer;
 use call::ActiveCall;
 use collab::rpc::RECONNECT_TIMEOUT;
 use collections::{HashMap, HashSet};
+use context_server::{ContextServer, ContextServerId, test::create_fake_transport};
 use editor::{
     DocumentColorsRenderMode, Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT, MultiBufferOffset, RowInfo,
     SelectionEffects,
@@ -37,6 +38,7 @@ use multi_buffer::{AnchorRangeExt as _, MultiBufferRow};
 use pretty_assertions::assert_eq;
 use project::{
     ProgressToken, Project, ProjectPath, SERVER_PROGRESS_THROTTLE_TIMEOUT, WorktreeId,
+    context_server_store::ContextServerStore,
     lsp_store::{
         TokenType,
         emmet_ext::LspExpandAbbreviation,
@@ -53,10 +55,12 @@ use settings::{
 };
 use std::{
     any::TypeId,
+    cell::RefCell,
     collections::BTreeSet,
     num::NonZeroU32,
     ops::{Deref as _, Range},
     path::{Path, PathBuf},
+    rc::Rc,
     str::FromStr as _,
     sync::{
         Arc,
@@ -7624,6 +7628,99 @@ async fn test_guest_settings_wait_for_worktree_trust(
 
     trust_worktree(&rejoined, worktree_id, cx_b);
     assert_eq!(project_tab_size(cx_b), Some(8));
+}
+
+#[gpui::test]
+async fn test_guest_context_servers_wait_for_worktree_trust(
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(cx_a.executor()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    // Install the factory before either project is created so even startup uses
+    // fake transports.
+    let install_fake_servers = |cx: &mut TestAppContext| {
+        let created = Rc::new(RefCell::new(Vec::new()));
+
+        cx.update(|cx| {
+            let created = created.clone();
+
+            cx.observe_new::<ContextServerStore>(move |store, _, cx| {
+                let created = created.clone();
+                let executor = cx.background_executor().clone();
+
+                store.set_context_server_factory(Box::new(move |id, _| {
+                    created.borrow_mut().push(id.clone());
+                    let transport = create_fake_transport(id.0.to_string(), executor.clone());
+
+                    Arc::new(ContextServer::new(id, Arc::new(transport)))
+                }));
+            })
+            .detach();
+        });
+        created
+    };
+
+    let host_servers = install_fake_servers(cx_a);
+    let guest_servers = install_fake_servers(cx_b);
+
+    cx_b.update(|cx| {
+        project::trusted_worktrees::init(HashMap::default(), cx);
+
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(
+                    r#"{ "context_servers": { "user": { "command": "fake-user", "args": [] } } }"#,
+                    cx,
+                )
+                .result()
+                .unwrap();
+        });
+    });
+
+    let user_server_id = ContextServerId("user".into());
+    let project_server_id = ContextServerId("project".into());
+
+    client_a
+        .fs()
+        .insert_tree(
+            path!("/a"),
+            json!({ ".zed": {
+                "settings.json": r#"{ "context_servers": { "project": { "command": "fake-project", "args": [] } } }"#
+            } }),
+        )
+        .await;
+
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/a"), cx_a).await;
+    assert!(host_servers.borrow().contains(&project_server_id));
+    let shared_project_id = cx_a
+        .read(ActiveCall::global)
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+
+    let project_b = client_b.join_remote_project(shared_project_id, cx_b).await;
+    let (_workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let store = project_b.read_with(cx_b, |project, _| project.context_server_store());
+
+    assert!(has_restricted_worktrees(&project_b, cx_b));
+    assert!(!guest_servers.borrow().contains(&project_server_id));
+    store.read_with(cx_b, |store, _| {
+        assert!(store.get_running_server(&user_server_id).is_some());
+        assert!(store.settings_for_server(&project_server_id).is_none());
+    });
+
+    trust_worktree(&project_b, worktree_id, cx_b);
+    cx_b.condition(&store, |store, _| {
+        store.get_running_server(&project_server_id).is_some()
+            && store.get_running_server(&user_server_id).is_some()
+    })
+    .await;
 }
 
 #[gpui::test]
